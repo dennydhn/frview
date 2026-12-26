@@ -365,27 +365,69 @@ class FWIComparison:
             return ""
         txt = "Common to all runs:  " + ",  ".join(f"{k} = {v}" for k, v in common.items())
         return "\n".join(textwrap.wrap(txt, width=width))
+    
+    @staticmethod
+    def _wrap_text(text: str, width: int) -> str:
+        if not text:
+            return ""
+        return "\n".join(textwrap.wrap(str(text), width=max(8, width), break_long_words=True))
+
+    @staticmethod
+    def _adaptive_fontsize(n_cols: int, base: float = 9.0, min_fs: float = 6.0) -> float:
+        """Skala ukuran font menurun secara halus jika kolom semakin banyak."""
+        if n_cols <= 4:
+            return base
+        return max(min_fs, base - 0.35 * (n_cols - 4))
+
+    def _compute_table_layout(self, df_vals: list[list[str]], headers: list[str],
+                              max_col_chars: dict[int, int] | None = None,
+                              fs: float = 8.5):
+        """
+        Hitung proporsi lebar kolom (colWidths) dan jumlah baris maksimum per row
+        setelah text wrapping.
+        """
+        n_cols = len(headers)
+        max_col_chars = max_col_chars or {}
+
+        # Hitung panjang efektif setiap kolom
+        col_lens = []
+        for c in range(n_cols):
+            limit = max_col_chars.get(c, 22)
+            raw_max = max([len(str(headers[c]))] + [len(str(r[c])) for r in df_vals])
+            col_lens.append(min(max(raw_max, 5), limit))
+
+        total = sum(col_lens)
+        col_widths = [L / total for L in col_lens]
+
+        # Wrap teks setiap sel & hitung tinggi baris relatif
+        wrapped_headers = [self._wrap_text(headers[c], col_lens[c]) for c in range(n_cols)]
+        header_lines = max(h.count("\n") + 1 for h in wrapped_headers)
+
+        wrapped_rows = []
+        row_lines = []
+        for row in df_vals:
+            wr = [self._wrap_text(row[c], col_lens[c]) for c in range(n_cols)]
+            wrapped_rows.append(wr)
+            row_lines.append(max(cell.count("\n") + 1 for cell in wr))
+
+        # Estimasi tinggi dalam inci
+        line_h_in = (fs * 1.45) / 72.0 + 0.04
+        total_h_in = (header_lines + sum(row_lines)) * line_h_in + 0.55
+        return wrapped_rows, wrapped_headers, col_widths, [header_lines] + row_lines, total_h_in
 
     def plot_comparison(self, bands=None, metrics=None, normalize=False, connect=True,
                         show_params=True, show_final=True, show_thresholds=True,
                         common_sections=("misfit",), final_metrics=None,
                         diff_kw=None, figsize=None, title="FWI run comparison"):
-        """
-        Layout: tabel parameter yang berbeda (atas), grid metrik x band (tengah),
-        tabel nilai akhir (bawah).
-        normalize : False | True/'phase' | 'band'  (misfit)
-        connect   : True | 'faint' | False  (penghubung antar phase pada satu run)
-        """
         bands = bands or self.band_ids
-        # log tiap run, dengan normalisasi misfit bila diminta
         logs = {lab: FWIProject._norm_misfit(p.log, normalize) if p.files["logs"] else None
                 for lab, p in self.runs.items()}
         allcols = set().union(*[set(d.columns) for d in logs.values() if d is not None])
         metrics = [m for m in (metrics or ("misfit", "model_error", "corr", "sims_per_shot",
                                             "skip_fraction")) if m in allcols]
         nb, nm = len(bands), len(metrics)
+        n_runs = len(self.runs)
 
-        # tabel parameter
         diff = self.config_diff(**(diff_kw or {}))
         ptab = diff.table() if show_params else None
         common = diff.common(common_sections) if show_params else {}
@@ -393,30 +435,80 @@ class FWIComparison:
             warnings.warn("vp_start/vp_true berbeda antar run: model_error & corr tidak disorot "
                           "sebagai 'terbaik'.")
 
-        width_in = figsize[0] if figsize else 5.4 * nb
+        # --- 1. Lebar figure adaptif terhadap jumlah band DAN jumlah run ---
+        min_w_for_runs = 3.2 + 1.55 * n_runs if show_params else 5.5
+        min_w_for_bands = 5.4 * nb
+        width_in = figsize[0] if figsize else max(min_w_for_bands, min_w_for_runs, 8.5)
+
+        # --- 2. Pra-hitung layout tabel parameter ---
+        t_in, p_layout = 0.0, None
+        if ptab is not None and not ptab.empty:
+            p_fs = self._adaptive_fontsize(len(ptab.columns), base=8.5, min_fs=6.5)
+            p_limits = {0: 28, 1: 18}  # batas karakter wrap: parameter=28, unit=18
+            for c in range(2, len(ptab.columns)):
+                p_limits[c] = 16       # batas karakter wrap per run
+            p_layout = self._compute_table_layout(
+                ptab.values.tolist(), list(ptab.columns), max_col_chars=p_limits, fs=p_fs
+            )
+            t_in = p_layout[4]
+        elif ptab is not None:
+            t_in = 0.8
+
+        # --- 3. Pra-hitung teks common ---
         ctext = self._wrap_common(common, int(width_in * 11))
         n_ctext = ctext.count("\n") + 1 if ctext else 0
-        t_in = (0.27 * (max(len(ptab), 1) + 1) + 0.55) if ptab is not None else 0.0
-        c_in = 0.2 * n_ctext + 0.1 if n_ctext else 0.0
+        c_in = (0.22 * n_ctext + 0.15) if n_ctext else 0.0
+
+        # --- 4. Pra-hitung layout tabel nilai akhir ---
         vals, best, noncomp = self._final_data(bands, final_metrics) if show_final else (None,) * 3
-        f_in = (0.3 * (len(self.runs) + 1) + 0.9) if show_final else 0.0
-        h_in = 2.3
-        fig = plt.figure(figsize=figsize or (width_in, t_in + c_in + h_in * nm + f_in + 1.0),
-                         layout="constrained")
-        ratios = [max(t_in, .01), max(c_in, .01)] + [h_in] * nm + [max(f_in, .01)]
+        f_in, f_layout = 0.0, None
+        if show_final:
+            cols = list(vals.columns)
+            heads = ["run"] + [f"B{b} {SHORT.get(m, m)}" for b, m in cols]
+            cells = []
+            for lab in vals.index:
+                row = [lab]
+                for c in cols:
+                    v = vals.loc[lab, c]
+                    if np.isnan(v):
+                        row.append("—")
+                    else:
+                        s = VAL_FMT.get(c[1], "{:.4g}").format(v)
+                        if noncomp.loc[lab, c]:
+                            s += " *"
+                        row.append(s)
+                cells.append(row)
+            f_fs = self._adaptive_fontsize(len(heads), base=8.5, min_fs=6.0)
+            f_limits = {0: 26}
+            for c in range(1, len(heads)):
+                f_limits[c] = 14
+            f_layout = self._compute_table_layout(cells, heads, max_col_chars=f_limits, fs=f_fs)
+            f_in = f_layout[4] + 0.35
+
+        # --- 5. Legenda multi-baris adaptif ---
+        phases = list(dict.fromkeys(ph for d in logs.values() if d is not None for ph in d["phase"]))
+        pmark = {ph: PHASE_MARKERS[i % len(PHASE_MARKERS)] for i, ph in enumerate(phases)}
+        # Perkiraan jumlah kolom legenda agar muat dalam width_in
+        est_item_w = 2.0
+        n_legend_items = n_runs + len(phases) + 1 + (1 if show_thresholds else 0)
+        legend_ncol = max(1, min(n_legend_items, int(width_in / est_item_w)))
+        legend_rows = int(np.ceil(n_legend_items / legend_ncol))
+        leg_in = 0.28 * legend_rows + 0.25
+
+        h_in = 2.35
+        total_h = t_in + c_in + h_in * nm + f_in + leg_in + 0.9
+        fig = plt.figure(figsize=figsize or (width_in, total_h), layout="constrained")
+        ratios = [max(t_in, 0.01), max(c_in, 0.01)] + [h_in] * nm + [max(f_in, 0.01)]
         gs = fig.add_gridspec(nm + 3, nb, height_ratios=ratios)
-        fig.suptitle(title, fontsize=14, weight="bold")
+        fig.suptitle(title, fontsize=max(12, min(16, int(width_in * 1.1))), weight="bold")
 
         if ptab is not None:
-            self._draw_param_table(fig.add_subplot(gs[0, :]), ptab)
+            self._draw_param_table(fig.add_subplot(gs[0, :]), ptab, layout=p_layout)
             if ctext:
                 axc = fig.add_subplot(gs[1, :])
                 axc.axis("off")
                 axc.text(0, 1, ctext, va="top", fontsize=8, color="0.3", transform=axc.transAxes)
 
-        # fase -> marker konsisten
-        phases = list(dict.fromkeys(ph for d in logs.values() if d is not None for ph in d["phase"]))
-        pmark = {ph: PHASE_MARKERS[i % len(PHASE_MARKERS)] for i, ph in enumerate(phases)}
         cfg_bands = self._ref.config.bands
         used_thr = False
 
@@ -463,7 +555,7 @@ class FWIComparison:
                 ax.grid(True, alpha=0.3)
 
         if show_final:
-            self._draw_final_table(fig.add_subplot(gs[nm + 2, :]), vals, best, noncomp)
+            self._draw_final_table(fig.add_subplot(gs[nm + 2, :]), vals, best, noncomp, layout=f_layout)
 
         handles = [Line2D([], [], color=self.colors[l], lw=2, label=l) for l in self.runs]
         handles += [Line2D([], [], color="0.4", marker=pmark[ph], ls="none", label=f"{ph} phase")
@@ -472,9 +564,11 @@ class FWIComparison:
         if used_thr:
             handles.append(Line2D([], [], color="0.4", ls="--", label="switch_rel threshold"))
         try:
-            fig.legend(handles=handles, loc="outside lower center", ncol=len(handles), frameon=False)
+            fig.legend(handles=handles, loc="outside lower center",
+                       ncol=legend_ncol, frameon=False, fontsize=8.5)
         except ValueError:
-            fig.legend(handles=handles, loc="lower center", ncol=len(handles), frameon=False)
+            fig.legend(handles=handles, loc="lower center",
+                       ncol=legend_ncol, frameon=False, fontsize=8.5)
         return fig
 
     @staticmethod
@@ -494,7 +588,7 @@ class FWIComparison:
         for g in segs[1:]:
             ax.axvline(g["iter"].iloc[0] - 0.5, color=color, ls=":", lw=1, alpha=0.7)
 
-    def _draw_param_table(self, ax, ptab):
+    def _draw_param_table(self, ax, ptab, layout=None):
         ax.axis("off")
         ax.set_title("Parameters that differ between runs  (list values: one per band)",
                      loc="left", fontsize=11, fontweight="bold")
@@ -502,15 +596,28 @@ class FWIComparison:
             ax.text(0, 0.7, "Tidak ada parameter job.toml yang berbeda antar run.",
                     fontsize=10, transform=ax.transAxes)
             return
-        n = len(self.runs)
-        w = np.array([0.16, 0.14] + [(1 - 0.30) / n] * n)
-        tb = ax.table(cellText=ptab.values, colLabels=list(ptab.columns), colWidths=list(w),
+
+        if layout is None:
+            fs = self._adaptive_fontsize(len(ptab.columns), base=8.5, min_fs=6.5)
+            wrapped_rows, wrapped_headers, col_w, row_lines, _ = self._compute_table_layout(
+                ptab.values.tolist(), list(ptab.columns), fs=fs
+            )
+        else:
+            wrapped_rows, wrapped_headers, col_w, row_lines, _ = layout
+            fs = self._adaptive_fontsize(len(ptab.columns), base=8.5, min_fs=6.5)
+
+        tb = ax.table(cellText=wrapped_rows, colLabels=wrapped_headers, colWidths=col_w,
                       cellLoc="left", loc="upper left", bbox=[0, 0, 1, 1])
         tb.auto_set_font_size(False)
-        tb.set_fontsize(9)
+        tb.set_fontsize(fs)
+
+        # Atur tinggi setiap baris proporsional dengan jumlah baris teks hasil wrap
+        total_lines = sum(row_lines)
         labs = list(self.runs)
         for (r, c), cell in tb.get_celld().items():
+            cell.set_height(row_lines[r] / total_lines)
             cell.set_edgecolor("0.8")
+            cell.PAD = 0.06
             if r == 0:
                 if c >= 2:
                     cell.set_facecolor(self.colors[labs[c - 2]])
@@ -528,7 +635,7 @@ class FWIComparison:
                 else:
                     cell.set_text_props(fontweight="bold")
 
-    def _draw_final_table(self, ax, vals, best, noncomp):
+    def _draw_final_table(self, ax, vals, best, noncomp, layout=None):
         ax.axis("off")
         ax.set_title("Final values per band  (green = best: lowest model error, highest "
                      "correlation, lowest misfit)", loc="left", fontsize=11, fontweight="bold")
@@ -547,13 +654,26 @@ class FWIComparison:
                         s, any_nc = s + " *", True
                     row.append(s)
             cells.append(row)
-        tb = ax.table(cellText=cells, colLabels=heads, cellLoc="center", loc="upper left",
-                      colWidths=[0.16] + [0.84 / len(cols)] * len(cols),
-                      bbox=[0, 0.12, 1, 0.88])
+
+        if layout is None:
+            fs = self._adaptive_fontsize(len(heads), base=8.5, min_fs=6.0)
+            wrapped_rows, wrapped_headers, col_w, row_lines, _ = self._compute_table_layout(
+                cells, heads, fs=fs
+            )
+        else:
+            wrapped_rows, wrapped_headers, col_w, row_lines, _ = layout
+            fs = self._adaptive_fontsize(len(heads), base=8.5, min_fs=6.0)
+
+        tb = ax.table(cellText=wrapped_rows, colLabels=wrapped_headers, cellLoc="center",
+                      loc="upper left", colWidths=col_w, bbox=[0, 0.14, 1, 0.86])
         tb.auto_set_font_size(False)
-        tb.set_fontsize(9 if len(cols) <= 12 else 6.5)
+        tb.set_fontsize(fs)
+
+        total_lines = sum(row_lines)
         for (r, c), cell in tb.get_celld().items():
+            cell.set_height((row_lines[r] / total_lines) * 0.86)
             cell.set_edgecolor("0.8")
+            cell.PAD = 0.05
             if r == 0:
                 cell.set_facecolor("#e8e8e8")
                 cell.set_text_props(fontweight="bold")
@@ -570,8 +690,8 @@ class FWIComparison:
             elif noncomp.loc[lab, key]:
                 cell.set_text_props(color="0.5")
         if any_nc:
-            ax.text(0, 0.0, "* tidak sebanding (phase akhir berbeda, atau start/true model berbeda)",
-                    fontsize=7, color="0.4", transform=ax.transAxes)
+            ax.text(0, 0.02, "* tidak sebanding (phase akhir berbeda, atau start/true model berbeda)",
+                    fontsize=7.5, color="0.4", transform=ax.transAxes)
 
     # ------------------------------------------------- komparasi model
     def _final_model(self, lab, band=None):
