@@ -11,13 +11,19 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import math
 import re
+import textwrap
+from functools import lru_cache
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
+from matplotlib.font_manager import FontProperties
 from matplotlib.patches import Patch
+from matplotlib.textpath import TextPath
+from matplotlib.ticker import MaxNLocator
 import numpy as np
 import pandas as pd
 
@@ -102,18 +108,265 @@ class Model:
 # Tabel referensi (silakan diperluas: FWIProject-level, tidak mengubah logika)
 # ----------------------------------------------------------------------------
 PHASE_COLORS = {"ENV": "#1f77b4", "NormalizedL2": "#d95f02"}
-PHASE_FALLBACK = ["#2ca02c", "#9467bd", "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22"]
+PHASE_FALLBACK = ["#e377c2", "#8c564b", "#7f7f7f", "#bcbd22", "#17becf", "#000000"]
+
+# ----------------------------------------------------------------------------
+# Style bersama (mengikuti comparison.py) + layout ADAPTIF (ukuran dihitung dari isi)
+# ----------------------------------------------------------------------------
+SIMS_C, SKIP_C = "#2ca02c", "#7b3294"
+THR_REL_C, THR_ABS_C = "#d95f02", "#555555"
+HEADER_BG, ZEBRA_BG, EDGE_C, UNIT_C, BEST_BG = "#e8e8e8", "#f7f7f7", "0.8", "0.35", "#c8e6c9"
+TITLE_KW = dict(fontsize=11, fontweight="bold", loc="left")
+PHASE_MARKERS_BY_NAME = {"ENV": "o", "NormalizedL2": "D"}
+PERCENT_KEYS = {"misfit.switch_rel", "misfit.switch_abs", "misfit.switch_near"}
+ANNOTATE_DEFAULT = ("model_error", "corr", "sims_per_shot", "skip_fraction")
+ANNOT_OFFSET = {"model_error": (-8, 12), "corr": (-8, -16)}      # lainnya: (-8, 8)
+ANNOT_BOX = dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.75)
+MAX_FIG_W = 26.0          # lebar figure maksimum (inci) pada layout adaptif
+UI_REF_W, UI_MAX = 15.0, 1.35   # figure lebih lebar dari UI_REF_W -> font ikut membesar
 
 # Gaya per kolom log. Kolom tak dikenal tetap bisa diplot (gaya default).
 METRIC_STYLE = {
     "misfit":        dict(label="Misfit (log)", log=True),
     "model_error":   dict(label="Model error", ref=1.0),
     "corr":          dict(label="Correlation with true model", ref=0.0),
-    "sims_per_shot": dict(label="Simulations per shot", by_phase=False, color="#2ca02c",
-                          step=True, fmt="o-", zero=True, legend="sims / shot", marker="None"),
-    "skip_fraction": dict(label="Skip fraction", by_phase=False, color="#7b3294",
+    "sims_per_shot": dict(label="Simulations per shot", by_phase=False, color=SIMS_C,
+                          step=True, zero=True, legend="sims / shot", marker="None"),
+    "skip_fraction": dict(label="Skip fraction", by_phase=False, color=SKIP_C,
                           fmt="s--", zero=True, ls="--", marker="s", legend="skip fraction"),
 }
+
+
+@lru_cache(maxsize=None)
+def text_width_pt(s, size, mono=False, bold=False, italic=False):
+    """Lebar teks (poin) pada ukuran font tertentu; dipakai agar isi tabel tidak meluap."""
+    fp = FontProperties(family="monospace" if mono else "DejaVu Sans",
+                        weight="bold" if bold else "normal",
+                        style="italic" if italic else "normal")
+    w = 0.0
+    for line in str(s).split("\n"):
+        if line.strip():
+            w = max(w, TextPath((0, 0), line, size=size, prop=fp).get_extents().width)
+    return w
+
+
+def _tokens(text):
+    """Pecah teks menjadi potongan yang boleh dipatahkan: spasi, serta setelah . _ / - , ]
+    (agar nama panjang seperti 'preconditioning.smoothing.lateral' bisa dibungkus)."""
+    toks = []
+    words = str(text).split(" ")
+    for wi, w in enumerate(words):
+        sp = wi < len(words) - 1
+        parts = re.findall(r"[^._/\-,\]]*[._/\-,\]]|[^._/\-,\]]+", w) or [w]
+        for pi, part in enumerate(parts):
+            toks.append((part, sp and pi == len(parts) - 1))
+    return toks
+
+
+def wrap_text(text, cap_pt, size, **font):
+    """Bungkus teks agar lebar tiap baris <= cap_pt (poin). Memutus di spasi dan di tanda
+    pemisah; potongan yang masih terlalu panjang dipotong per karakter."""
+    out = []
+    for para in str(text).split("\n"):
+        line = ""
+        for piece, sp in _tokens(para):
+            cand = line + piece
+            if line and text_width_pt(cand.rstrip(), size, **font) > cap_pt:
+                out.append(line.rstrip())
+                cand = piece
+            while len(cand) > 1 and text_width_pt(cand, size, **font) > cap_pt:
+                k = len(cand) - 1
+                while k > 1 and text_width_pt(cand[:k], size, **font) > cap_pt:
+                    k -= 1
+                out.append(cand[:k])
+                cand = cand[k:]
+            line = cand + (" " if sp else "")
+        out.append(line.rstrip())
+    return "\n".join(out)
+
+
+def wrap_label(label, width=22):
+    """Bungkus label sumbu panjang menjadi 2 baris agar terbaca penuh."""
+    return textwrap.fill(label, width=width, break_long_words=False)
+
+
+def _col_metrics(hdr, rows, cs, size, pad, equal):
+    """Per kolom: lebar alami (satu baris) dan lebar minimum (potongan terlebar), inci."""
+    conv = lambda w: w / 72 / (1 - 2 * pad) + 0.07
+    nat, mn = [], []
+    for c in range(len(hdr)):
+        f = dict(mono=cs[c].get("mono", False), bold=cs[c].get("bold", False),
+                 italic=cs[c].get("italic", False))
+        cells = [(hdr[c], dict(bold=True))] + [(r[c], f) for r in rows]
+        nat.append(conv(max(text_width_pt(t, size, **ff) for t, ff in cells)))
+        mn.append(conv(max((text_width_pt(p, size, **ff) for t, ff in cells
+                            for line in t.split("\n") for p, _ in _tokens(line)), default=0.0)))
+    if equal:
+        for arr in (nat, mn):
+            m = max(arr[c] for c in equal)
+            for c in equal:
+                arr[c] = m
+    return nat, mn
+
+
+def table_comfort_width(header, rows, col_style=None, fs=9.0, caps=None, equal=None, pad=0.02):
+    """Lebar (inci) yang 'nyaman' untuk tabel: tiap kolom selebar isinya, tetapi dibatasi
+    caps[c] (kolom lebih lebar akan dibungkus). Dipakai untuk menentukan lebar figure."""
+    n = len(header)
+    cs = col_style or [{} for _ in range(n)]
+    hdr, rows = [str(h) for h in header], [[str(x) for x in r] for r in rows]
+    nat, mn = _col_metrics(hdr, rows, cs, fs, pad, equal)
+    tot = 0.0
+    for c in range(n):
+        cap = (caps or {}).get(c)
+        tot += max(mn[c], nat[c] if cap is None else min(nat[c], cap))
+    return tot
+
+
+def layout_table(header, rows, width_in, col_style=None, fs=9.0, min_fs=7.0,
+                 grow=None, equal=None, pad=0.02):
+    """
+    Hitung lebar kolom, pembungkusan teks, dan tinggi baris dari ukuran teks sebenarnya.
+    - Bila semua kolom muat satu baris: sisa lebar dibagi ke kolom `grow` (default semua).
+    - Bila tidak: lebar dibagi bertahap (water-filling) -> kolom pendek tetap utuh, kolom
+      panjang dibungkus (header, nama parameter, nilai) di tanda pemisah.
+    - Font hanya diperkecil bila pembungkusan pun tidak cukup (jarang; lebar figure
+      dibuat adaptif oleh pemanggil).
+    col_style per kolom: dict(mono, bold, italic, color, ha).  equal: kolom berlebar sama.
+    """
+    n = len(header)
+    cs = col_style or [{} for _ in range(n)]
+    hdr = [str(h) for h in header]
+    rows = [[str(x) for x in r] for r in rows]
+    fnt = lambda c: dict(mono=cs[c].get("mono", False), bold=cs[c].get("bold", False),
+                         italic=cs[c].get("italic", False))
+    size = fs
+    nat, mn = _col_metrics(hdr, rows, cs, size, pad, equal)
+    while sum(mn) > width_in and size > 5.5:
+        size -= 0.25
+        nat, mn = _col_metrics(hdr, rows, cs, size, pad, equal)
+    if sum(nat) <= width_in:
+        wid = list(nat)
+        idx = grow if grow else list(range(n))
+        for c in idx:
+            wid[c] += (width_in - sum(nat)) / len(idx)
+    else:
+        extra = [nat[c] - mn[c] for c in range(n)]
+        rem, left, alloc = max(width_in - sum(mn), 0.0), n, [0.0] * n
+        for c in sorted(range(n), key=lambda c: extra[c]):
+            a = min(extra[c], rem / left)
+            alloc[c], rem, left = a, rem - a, left - 1
+        wid = [mn[c] + alloc[c] for c in range(n)]
+    cap = lambda c: (wid[c] - 0.07) * 72 * (1 - 2 * pad) + 0.5
+    hdr = [wrap_text(hdr[c], cap(c), size, bold=True) for c in range(n)]
+    rows = [[wrap_text(r[c], cap(c), size, **fnt(c)) for c in range(n)] for r in rows]
+    line_h = size * 1.25 / 72
+    rh = lambda cells: max(str(x).count("\n") + 1 for x in cells) * line_h + 0.14
+    tot = sum(wid)
+    return dict(header=hdr, rows=rows, widths=[w / tot for w in wid], size=size,
+                heights=[rh(hdr)] + [rh(r) for r in rows], col_style=cs)
+
+
+def draw_table(ax, lay, header_colors=None, first_col_colors=None, zebra=True):
+    """Gambar tabel gaya comparison.py: header abu-abu tebal, baris zebra, garis tepi
+    abu-abu, kolom 1 monospace, kolom unit miring abu-abu."""
+    ax.axis("off")
+    tot_h = sum(lay["heights"])
+    tbl = ax.table(cellText=lay["rows"], colLabels=lay["header"], colWidths=lay["widths"],
+                   cellLoc="left", loc="upper left", bbox=[0, 0, 1, 1])
+    tbl.auto_set_font_size(False)
+    tbl.set_fontsize(lay["size"])
+    for (r, c), cell in tbl.get_celld().items():
+        cell.set_height(lay["heights"][r] / tot_h)
+        cell.set_edgecolor(EDGE_C)
+        cell.PAD = 0.02
+        if r == 0:
+            bg = (header_colors or {}).get(c)
+            cell.set_facecolor(bg or HEADER_BG)
+            cell.set_text_props(fontweight="bold", color="white" if bg else "k", ha="center")
+            continue
+        if zebra and r % 2 == 0:
+            cell.set_facecolor(ZEBRA_BG)
+        st, props = lay["col_style"][c], {}
+        if st.get("mono"):
+            props["family"] = "monospace"
+        if st.get("italic"):
+            props["style"] = "italic"
+        if st.get("bold"):
+            props["fontweight"] = "bold"
+        if st.get("color"):
+            props["color"] = st["color"]
+        if st.get("ha"):
+            props["ha"] = st["ha"]
+        if first_col_colors is not None and c == 0:
+            cell.set_facecolor(first_col_colors[r - 1])
+            props.update(color="white", fontweight="bold")
+        if props:
+            cell.set_text_props(**props)
+    return tbl
+
+
+def adaptive_width(base, need_fn, max_w=MAX_FIG_W):
+    """Pilih lebar figure (inci) dan faktor skala font `ui`.
+    need_fn(ui) -> lebar total yang dibutuhkan tabel (termasuk margin) pada skala ui."""
+    W = base
+    for _ in range(5):
+        ui = min(max(W / UI_REF_W, 1.0), UI_MAX)
+        W2 = min(max(base, need_fn(ui)), max_w)
+        done = abs(W2 - W) < 0.2
+        W = W2
+        if done:
+            break
+    return W, min(max(W / UI_REF_W, 1.0), UI_MAX)
+
+
+def legend_plan(labels, W_in, ui, base_fs=10.0):
+    """Jumlah kolom/baris legenda agar seluruh entri muat di lebar figure."""
+    fs = base_fs * ui
+    ent = [text_width_pt(str(l), fs) / 72 + 4.8 * fs / 72 for l in labels]
+    ncol = max(1, min(len(labels), int(0.95 * W_in // max(ent))))
+    rows = math.ceil(len(labels) / ncol)
+    return math.ceil(len(labels) / rows), rows, fs
+
+
+class FigStack:
+    """Susun blok vertikal (inci) dari atas ke bawah; semua margin ikut skala `ui`, sehingga
+    ukuran tabel/panel deterministik dan teks tidak saling menimpa."""
+
+    def __init__(self, width_in, ui=1.0, top=0.9, bottom=1.0, left_in=1.1, right_in=0.45):
+        self.W, self.ui = width_in, ui
+        self.top, self.bottom = top * ui, bottom * ui
+        self.left_in, self.right_in = left_in * ui, right_in * ui
+        self.blocks, self.pos, self.H = [], {}, None
+
+    @property
+    def region_w(self):
+        return self.W - self.left_in - self.right_in
+
+    def add(self, key, h):
+        self.blocks.append((key, float(h)))
+
+    def finalize(self):
+        self.H = self.top + self.bottom + sum(h for _, h in self.blocks)
+        y = self.H - self.top
+        for key, h in self.blocks:
+            y -= h
+            self.pos[key] = (y, h)
+        return self.H
+
+    def rect(self, key, height_in, pad_bottom=0.0):
+        y0, _ = self.pos[key]
+        return [self.left_in / self.W, (y0 + pad_bottom) / self.H,
+                self.region_w / self.W, height_in / self.H]
+
+    def grid(self, key, max_w=None):
+        """Area GridSpec; bila max_w < region_w, panel dipersempit & dipusatkan."""
+        y0, h = self.pos[key]
+        shift = max(0.0, (self.region_w - max_w) / 2) if max_w else 0.0
+        return dict(left=(self.left_in + shift) / self.W,
+                    right=1 - (self.right_in + shift) / self.W,
+                    bottom=y0 / self.H, top=(y0 + h) / self.H)
+
 
 _META_PATH = Path(__file__).with_name("config_meta.json")
 _META = json.loads(_META_PATH.read_text(encoding="utf-8")) if _META_PATH.exists() else {}
@@ -357,7 +610,7 @@ class FWIProject:
         if sources:
             ax.plot(a["sx"] * s, np.full(len(a["sx"]), ydep(a["sz"])) * s, "*",
                     ms=9, color="red", mec="k", mew=0.5, label="source")
-        ax.legend(loc="lower right", fontsize=7, framealpha=0.8)
+        ax.legend(loc="lower right", fontsize=9, framealpha=0.9)
 
     # -------------------------------------------------------------- plot model
     def plot_model(self, name="true", depth=True, units="km", show_sources=False,
@@ -374,7 +627,7 @@ class FWIProject:
         if lim:
             kw.update(vmin=lim[0], vmax=lim[1])
         im = self._show(ax, m.data, m, depth, units, **kw)
-        ax.set_title(title or f"{self.param} - {name}")
+        ax.set_title(title or f"{self.param} - {name}", **TITLE_KW)
         if show_sources or show_receivers:
             self._draw_acq(ax, m, depth, units, show_sources, show_receivers)
         if colorbar:
@@ -400,7 +653,7 @@ class FWIProject:
         for ax, n in zip(axes.flat, names):
             m = self.get_model(n)
             im = self._show(ax, m.data, m, depth, units, **kw)
-            ax.set_title(n, fontsize=10, loc="left")
+            ax.set_title(n, **TITLE_KW)
             if show_sources or show_receivers:
                 self._draw_acq(ax, m, depth, units, show_sources, show_receivers)
             if lim is None:
@@ -434,7 +687,7 @@ class FWIProject:
                                  sharex=True, sharey=True)
         for ax, n in zip(axes.flat, names):
             im = self._show(ax, diffs[n], vt, depth, units, cmap=cmap, vmin=-vmax, vmax=vmax)
-            ax.set_title(f"{n} - true", fontsize=10, loc="left")
+            ax.set_title(f"{n} - true", **TITLE_KW)
             if show_sources or show_receivers:
                 self._draw_acq(ax, vt, depth, units, show_sources, show_receivers)
         fig.colorbar(im, ax=axes, pad=0.01, fraction=0.02,
@@ -455,7 +708,7 @@ class FWIProject:
         for ax, d, t in zip(axes, (upd, exp), (f"{name} - start (update)",
                                               "true - start (diharapkan)")):
             im = self._show(ax, d, v, depth, units, cmap=cmap, vmin=-vmax, vmax=vmax)
-            ax.set_title(t, fontsize=10, loc="left")
+            ax.set_title(t, **TITLE_KW)
             if show_sources or show_receivers:
                 self._draw_acq(ax, v, depth, units, show_sources, show_receivers)
         fig.colorbar(im, ax=axes, pad=0.01, fraction=0.02, label="dVp (m/s)")
@@ -550,22 +803,25 @@ class FWIProject:
         return sel
 
     @staticmethod
-    def _fmt_cfg(key, v, zero_as_off=True):
+    def _fmt_cfg(key, v, zero_as_off=True, use_percent=True):
         if v is None:
             return "–"
         is_num = isinstance(v, (int, float)) and not isinstance(v, bool)
         if zero_as_off and key.startswith("misfit.") and key != "misfit.type" and (v is False or (is_num and v == 0)):
             return "off"
+        if use_percent and key in PERCENT_KEYS and is_num:
+            return f"{round(v * 100, 6):g}%"
         if isinstance(v, float):
             return f"{v:g}"
         return str(v)
 
     def config_table(self, params="misfit", bands=None, zero_as_off=True,
-                     show_meaning=None) -> pd.DataFrame:
+                     show_meaning=None, use_percent=True) -> pd.DataFrame:
         """
         DataFrame parameter | unit | band N... | meaning untuk parameter job.toml terpilih.
         params : 'misfit' | 'optimizer' | ['misfit.*', 'optimizer.type', 'grid.h'] | 'all'
                  (nama section, kunci persis, atau pola fnmatch)
+        use_percent  : parameter pecahan (switch_rel, ...) ditampilkan sebagai %.
         show_meaning : None (otomatis: tampil bila ada penjelasan) | True | False
         """
         bands = bands or self.band_ids
@@ -575,11 +831,13 @@ class FWIProject:
         for k in self._select_keys(params, keys):
             short = k[len("misfit."):] if k.startswith("misfit.") else None
             unit = MISFIT_UNIT.get(short) if short else CONFIG_UNIT.get(k)
+            if unit and use_percent and k in PERCENT_KEYS:
+                unit = unit.replace("fraction", "%", 1)
             meaning = MISFIT_MEANING.get(short, "") if short else CONFIG_MEANING.get(k, "")
             any_meaning |= bool(meaning)
             r = {"parameter": k, "unit": unit or "–"}
             for b in bands:
-                r[f"band {b}"] = self._fmt_cfg(k, flat[b].get(k), zero_as_off)
+                r[f"band {b}"] = self._fmt_cfg(k, flat[b].get(k), zero_as_off, use_percent)
             r["meaning"] = meaning
             rows.append(r)
         df = pd.DataFrame(rows, columns=["parameter", "unit", *[f"band {b}" for b in bands], "meaning"])
@@ -588,14 +846,14 @@ class FWIProject:
         return df
 
     def _skip_thresholds(self, band, d):
-        """Garis ambang skip_fraction dari parameter misfit (bila ada)."""
+        """Garis ambang skip_fraction dari parameter misfit: list (nilai, nama)."""
         if "skip_fraction" not in d or d.empty:
             return []
         p, s0, out = self.misfit_params(band), d["skip_fraction"].iloc[0], []
         if p.get("switch_rel"):
-            out.append((p["switch_rel"] * s0, f"switch_rel: {p['switch_rel'] * s0:.3f}"))
+            out.append((p["switch_rel"] * s0, "switch_rel"))
         if p.get("switch_abs"):
-            out.append((p["switch_abs"], f"switch_abs: {p['switch_abs']:.3f}"))
+            out.append((p["switch_abs"], "switch_abs"))
         return out
 
     # ----------------------------------------------------------- helper log
@@ -627,31 +885,37 @@ class FWIProject:
         return [m for m in metrics if m in d.columns]
 
     @staticmethod
-    def _label(m, normalize):
+    def _label(m, normalize, use_percent=False):
         st = METRIC_STYLE.get(m, {})
         if m == "misfit" and normalize:
-            return "Misfit / " + ("awal band" if normalize == "band" else "awal phase") + " (log)"
-        return st.get("label", m)
+            lab = "Misfit / " + ("band start" if normalize == "band" else "phase start") + " (log)"
+        elif m == "skip_fraction" and use_percent:
+            lab = "Skip fraction (%)"
+        else:
+            lab = st.get("label", m)
+        return wrap_label(lab)
 
     def _draw_series(self, ax, d, col, xcol, colors, connect="faint", color=None,
                      by_phase=True, fmt="o-", step=False, markers=False):
-        """Gambar satu metrik. Tiap phase digambar terpisah; connect mengatur
-        garis penghubung antar phase dalam band yang sama: False | 'faint' | True."""
-        kw = dict(ms=4, lw=1.8)
-        if step:
-            kw["drawstyle"] = "steps-mid"
+        """Gambar satu metrik (gaya comparison.py). Tiap phase digambar terpisah dengan
+        warna phase; connect mengatur penghubung antar phase dalam band yang sama:
+        False | 'faint' (abu-abu tipis) | True (warna phase)."""
         if not by_phase:
-            ax.plot(d[xcol], d[col], fmt, color=color, **kw)
+            if step:
+                ax.step(d[xcol], d[col], where="mid", color=color, lw=2)
+                ax.plot(d[xcol], d[col], "o", color=color, ms=3)
+            else:
+                ax.plot(d[xcol], d[col], fmt, color=color, ms=4, lw=1.8)
             return
         prev, mk = None, "os^D"
         for i, g in enumerate(self._segments(d)):
             c = color or colors[g["phase"].iloc[0]]
             f = (mk[i % 4] + "-") if markers else fmt
-            ax.plot(g[xcol], g[col], f, color=c, **kw)
+            ax.plot(g[xcol], g[col], f, color=c, ms=4, lw=1.8, zorder=2)
             if prev is not None and connect and prev["band"].iloc[-1] == g["band"].iloc[0]:
                 ax.plot([prev[xcol].iloc[-1], g[xcol].iloc[0]],
                         [prev[col].iloc[-1], g[col].iloc[0]],
-                        color="0.7" if connect == "faint" else c, lw=1, zorder=0)
+                        color="0.75" if connect == "faint" else c, lw=1, zorder=1)
             prev = g
 
     def _shade(self, ax, d, xcol, colors, alpha=0.07):
@@ -660,16 +924,22 @@ class FWIProject:
                        color=colors[g["phase"].iloc[0]], alpha=alpha, lw=0)
 
     @staticmethod
-    def _annotate_last(ax, d, col, xcol):
+    def _annotate_last(ax, d, col, xcol, scale=1.0, use_percent=False, fontsize=9):
+        """Nilai akhir tiap band, tebal, dengan latar putih tipis agar terbaca di atas garis."""
         x, y = d[xcol].iloc[-1], d[col].iloc[-1]
         if col == "model_error":
             txt = f"{y:.3f}\n({(y - 1) * 100:+.1f}%)".replace("-", "−")
-        elif col in ("sims_per_shot",):
+        elif col == "sims_per_shot":
             txt = f"{y:.0f}"
+        elif col == "skip_fraction":
+            txt = f"{y * 100:.1f}%" if use_percent else f"{y:.3f}"
+        elif col == "misfit":
+            txt = f"{y:.2e}"
         else:
-            txt = f"{y:.3g}" if col == "misfit" else f"{y:.3f}"
-        ax.annotate(txt, (x, y), xytext=(0, 7), textcoords="offset points",
-                    ha="right", fontsize=8, weight="bold")
+            txt = f"{y:.3f}"
+        ax.annotate(txt, (x, y * scale), xytext=ANNOT_OFFSET.get(col, (-8, 8)),
+                    textcoords="offset points", ha="right", fontsize=fontsize, fontweight="bold",
+                    bbox=ANNOT_BOX, zorder=5)
 
     # ---------------------------------------------------------------- plot_misfit
     def plot_misfit(self, band=None, xaxis="global", normalize=False, connect="faint", ax=None):
@@ -689,7 +959,7 @@ class FWIProject:
             self._shade(ax, df, xcol, colors)
             self._draw_series(ax, df, "misfit", xcol, colors, connect)
             handles = [Patch(color=c, label=ph) for ph, c in colors.items() if ph in set(df["phase"])]
-            ax.legend(handles=handles, title="phase", fontsize=8)
+            ax.legend(handles=handles, title="phase", fontsize=9)
             if band is None:
                 self._mark_bands(ax, df)
         else:
@@ -697,7 +967,7 @@ class FWIProject:
                 self._draw_series(ax, g, "misfit", "iter", colors, connect,
                                   color=f"C{b - 1}", markers=True)
             ax.legend(handles=[Line2D([], [], color=f"C{b - 1}", marker="o", label=f"band{b}")
-                               for b in sorted(df["band"].unique())], fontsize=8)
+                               for b in sorted(df["band"].unique())], fontsize=9)
             xcol = "iter"
         ax.set_yscale("log")
         ax.set_xlabel("Iterasi (global)" if xcol == "iter_global" else "Iterasi (lokal)")
@@ -712,7 +982,7 @@ class FWIProject:
             if b != first:
                 ax.axvline(g["iter_global"].iloc[0] - 0.5, color="k", ls="--", lw=1)
             ax.text(g["iter_global"].iloc[0], 1.01, f"band{b}",
-                    transform=ax.get_xaxis_transform(), fontsize=8, va="bottom")
+                    transform=ax.get_xaxis_transform(), fontsize=9, fontweight="bold", va="bottom")
 
     # ----------------------------------------------------------- plot_log_metrics
     def plot_log_metrics(self, band=None, metrics=None, normalize=True, connect="faint"):
@@ -756,17 +1026,17 @@ class FWIProject:
     # ----------------------------------------------------------- plot_band_summary
     def plot_band_summary(self, bands=None, metrics=None, normalize=False, connect="faint",
                           show_table=True, table_params="misfit", show_thresholds=True,
-                          annotate=True, zero_as_off=True, figsize=None,
+                          annotate=True, zero_as_off=True, use_percent=True, figsize=None,
                           title="FWI performance by frequency band"):
         """
-        Satu kolom per band, satu baris per metrik (gaya figure 'FWI performance by
-        frequency band'). Shading dan warna menandai phase; garis 'switch' menandai
-        pergantian phase; tabel parameter dibaca dari job.toml.
-        table_params : parameter yang ditampilkan di tabel atas: 'misfit' (default),
-            'optimizer', ['misfit.*', 'optimizer.type', 'grid.h'], 'all', atau None
-            (lihat config_table). show_table=False menyembunyikan tabel.
-        Metrik yang tidak ada di log dilewati; metrik lain bisa ditambahkan lewat
-        `metrics=[...]` dan METRIC_STYLE.
+        Satu kolom per band, satu baris per metrik. Gaya mengikuti comparison.py.
+        LAYOUT ADAPTIF: lebar figure, lebar kolom tabel, pembungkusan teks, ukuran font,
+        dan susunan legenda dihitung dari isi (jumlah band, parameter, panjang teks).
+        table_params : parameter di tabel atas: 'misfit' (default), 'optimizer',
+            ['misfit.*', 'optimizer.type', 'grid.h'], 'all', atau None (lihat config_table).
+        use_percent  : pecahan (skip fraction, switch_rel, ...) ditampilkan sebagai %.
+        annotate     : True (metrik default) | False | list nama metrik.
+        figsize      : (lebar, _) memaksa lebar; tinggi selalu dihitung otomatis.
         """
         bands = bands or self.band_ids
         df = self._norm_misfit(self.log, normalize)
@@ -774,97 +1044,145 @@ class FWIProject:
             df, metrics or ("misfit", "model_error", "corr", "sims_per_shot", "skip_fraction"))
         colors = self._phase_colors()
         nb, nm = len(bands), len(metrics)
-        table = self.config_table(table_params, bands, zero_as_off) if (show_table and self.config.raw) else None
+        k = 100 if use_percent else 1
+        fmtf = (lambda v: f"{v * 100:.1f}%") if use_percent else (lambda v: f"{v:.3f}")
+        cfg_bands = self.config.bands
+        ann = set(ANNOTATE_DEFAULT) if annotate is True else (set(annotate) if annotate else set())
+        sel = df[df["band"].isin(bands)]
+
+        # ---- legenda & ambang
+        handles = [Patch(color=colors[ph], label=f"{ph} phase")
+                   for ph in colors if ph in set(sel["phase"])]
+        for m in metrics:
+            sty = METRIC_STYLE.get(m, {})
+            if not sty.get("by_phase", True):
+                handles.append(Line2D([], [], color=sty["color"], lw=2 if sty.get("step") else 1.8,
+                                      ls=sty.get("ls", "-"), marker=sty.get("marker"), ms=4,
+                                      label=sty.get("legend", m)))
+        thr = {}
+        if show_thresholds and "skip_fraction" in metrics:
+            for b in bands:
+                thr[b] = self._skip_thresholds(b, df[df["band"] == b].reset_index(drop=True))
+        used = {name for v in thr.values() for _, name in v}
+        if "switch_rel" in used:
+            handles.append(Line2D([], [], color=THR_REL_C, ls=":", lw=1.5,
+                                  label="switch threshold" if used == {"switch_rel"} else "switch_rel threshold"))
+        if "switch_abs" in used:
+            handles.append(Line2D([], [], color=THR_ABS_C, ls=":", lw=1.5, label="switch_abs threshold"))
+
+        # ---- isi tabel (belum digambar) -> menentukan lebar figure
+        table = (self.config_table(table_params, bands, zero_as_off, use_percent=use_percent)
+                 if (show_table and table_params and self.config.raw) else None)
         if table is not None and table.empty:
             table = None
-        t_in = 0.27 * (len(table) + 1) + 0.5 if table is not None else 0.0
-        h_in = 2.3
-        figsize = figsize or (5.4 * nb, t_in + h_in * nm + 1.0)
-        fig = plt.figure(figsize=figsize, layout="constrained")
-        gs = fig.add_gridspec(nm + 1, nb, height_ratios=[max(t_in, 0.01)] + [h_in] * nm)
-        fig.suptitle(title, fontsize=14, weight="bold")
-
         if table is not None:
-            axt = fig.add_subplot(gs[0, :])
-            axt.axis("off")
-            only_misfit = all(p.startswith("misfit.") for p in table["parameter"])
-            axt.set_title("Misfit parameters" if only_misfit else "Config parameters",
-                          loc="left", fontsize=11, fontweight="bold")
-            # widths = np.array([0.16, 0.14] + [0.075] * nb + ([0.45] if "meaning" in table.columns else []))
-            widths = np.array([0.22, 0.08] + [0.10] * nb + ([0.40] if "meaning" in table.columns else []))
-            tb = axt.table(cellText=table.values, colLabels=list(table.columns),
-                           colWidths=list(widths / widths.sum()), cellLoc="left",
-                           loc="upper left", bbox=[0, 0, 1, 1])
-            tb.auto_set_font_size(False)
-            tb.set_fontsize(9)
-            for (r, c), cell in tb.get_celld().items():
-                cell.set_edgecolor("0.8")
-                if r == 0:
-                    cell.set_facecolor("#e8e8e8")
-                    cell.set_text_props(color="k", fontweight="bold")
+            has_mean = "meaning" in table.columns
+            cs = ([dict(mono=True), dict(italic=True, color=UNIT_C)] + [dict(bold=True)] * nb
+                  + ([{}] if has_mean else []))
+            t_header, t_rows = list(table.columns), table.values.tolist()
+            last = len(t_header) - 1
+
+            def tab_need(ui):
+                caps = {0: 2.8 * ui, 1: 1.7 * ui, **({last: 4.5 * ui} if has_mean else {})}
+                return table_comfort_width(t_header, t_rows, cs, 9 * ui, caps) + 1.55 * ui
+
+        base_w = max(5.2 * nb, 9.0)
+        if figsize:
+            W = figsize[0]
+            ui = min(max(W / UI_REF_W, 1.0), UI_MAX)
+        else:
+            W, ui = adaptive_width(base_w, tab_need if table is not None else (lambda u: 0))
+        s = lambda x: x * ui
+
+        # ---- layout vertikal (inci)
+        stack = FigStack(W, ui)
+        lay = None
+        if table is not None:
+            lay = layout_table(t_header, t_rows, stack.region_w, cs, fs=s(9), min_fs=s(7),
+                               grow=[last] if has_mean else None)
+            stack.add("table", s(0.5) + sum(lay["heights"]))
+            stack.add("gap", s(0.75))
+        else:
+            stack.add("gap", s(0.5))
+        stack.add("panels", 2.9 * (1 + 0.4 * (ui - 1)) * nm)
+        ncol_leg, rows_leg, leg_fs = legend_plan([h.get_label() for h in handles], W, ui)
+        stack.bottom = s(0.8) + rows_leg * s(0.32)      # ruang label x + legenda
+        H = stack.finalize()
+
+        with plt.rc_context({"font.size": s(10)}):
+            fig = plt.figure(figsize=(W, H))
+            fig.suptitle(title, fontsize=s(15), fontweight="bold", y=1 - s(0.15) / H)
+            if lay is not None:
+                ax = fig.add_axes(stack.rect("table", sum(lay["heights"])))
+                only_misfit = all(str(p).startswith("misfit.") for p in table["parameter"])
+                ax.set_title("Misfit parameters" if only_misfit else "Config parameters",
+                             loc="left", fontsize=s(11), fontweight="bold", pad=8)
+                draw_table(ax, lay)
+
+            # ---- panel metrik (dipusatkan & dibatasi lebarnya bila band sedikit)
+            gs = fig.add_gridspec(nm, nb, hspace=0.45, wspace=0.25,
+                                  **stack.grid("panels", max_w=s(7.0) * nb + s(1.5)))
+            axes = [[fig.add_subplot(gs[i, j]) for j in range(nb)] for i in range(nm)]
+            for j, b in enumerate(bands):
+                d = df[df["band"] == b].reset_index(drop=True)
+                it_max = cfg_bands[b - 1][2] if 0 < b <= len(cfg_bands) else None
+                if 0 < b <= len(cfg_bands):
+                    f1, f2, n_it = cfg_bands[b - 1]
+                    axes[0][j].set_title(f"Band {b}: {f1:g}–{f2:g} Hz\n(max iter {n_it})",
+                                         fontweight="bold")
                 else:
-                    if r % 2 == 0:
-                        cell.set_facecolor("#f7f7f7")
-                    if c == 0:
-                        cell.set_text_props(family="monospace")
-                    elif 2 <= c < 2 + nb:
-                        cell.set_text_props(fontweight="bold")
-                    elif c == 1:
-                        cell.set_text_props(style="italic", color="0.35")
+                    axes[0][j].set_title(f"Band {b}", fontweight="bold")
+                for i, m in enumerate(metrics):
+                    ax = axes[i][j]
+                    ax.grid(alpha=0.3)
+                    if j == 0:
+                        ax.set_ylabel(self._label(m, normalize, use_percent))
+                    if i == nm - 1:
+                        ax.set_xlabel("iteration")
+                    if d.empty or m not in d.columns:
+                        ax.text(0.5, 0.5, "no data", ha="center", va="center",
+                                transform=ax.transAxes, color="0.5")
+                        continue
+                    sty = METRIC_STYLE.get(m, {})
+                    sc = k if m == "skip_fraction" else 1
+                    dd = d.assign(**{m: d[m] * sc}) if sc != 1 else d
+                    self._shade(ax, d, "iter", colors)
+                    self._draw_series(ax, dd, m, "iter", colors, connect,
+                                      by_phase=sty.get("by_phase", True), color=sty.get("color"),
+                                      fmt=sty.get("fmt", "o-"), step=sty.get("step", False))
+                    if sty.get("log"):
+                        ax.set_yscale("log")
+                    ax.set_xlim(-0.5, max(it_max or 0, d["iter"].max()) + 0.5)
+                    ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+                    if m == "misfit":
+                        for g in self._segments(d)[1:]:
+                            x0 = g["iter"].iloc[0] - 0.5
+                            ax.axvline(x0, color="k", ls="--", lw=1)
+                            ax.text(x0 + 0.2, 0.97, "switch", rotation=90, fontsize=s(8), va="top",
+                                    transform=ax.get_xaxis_transform())
+                    if m == "skip_fraction":
+                        for v, name in thr.get(b, []):
+                            c = THR_REL_C if name == "switch_rel" else THR_ABS_C
+                            ax.axhline(v * k, color=c, ls=":", lw=1.5)
+                            ax.text(0.02, v * k, f"{name}: {fmtf(v)}", color=c, fontsize=s(8),
+                                    ha="left", va="top", bbox=ANNOT_BOX,
+                                    transform=ax.get_yaxis_transform())
+                    if m in ann:
+                        self._annotate_last(ax, d, m, "iter", sc, use_percent, fontsize=s(9))
 
-        cfg_bands = self.config.bands
-        used_thr = False
-        for j, b in enumerate(bands):
-            d = df[df["band"] == b].reset_index(drop=True)
+            # ---- batas y bersama antar band
             for i, m in enumerate(metrics):
-                ax = fig.add_subplot(gs[i + 1, j])
-                st = METRIC_STYLE.get(m, {})
-                self._shade(ax, d, "iter", colors)
-                self._draw_series(ax, d, m, "iter", colors, connect,
-                                  by_phase=st.get("by_phase", True), color=st.get("color"),
-                                  fmt=st.get("fmt", "o-"), step=st.get("step", False))
-                if st.get("log"):
-                    ax.set_yscale("log")
-                if st.get("zero"):
-                    ax.set_ylim(bottom=0)
-                if i == 0:
-                    if 0 < b <= len(cfg_bands):
-                        f1, f2, n = cfg_bands[b - 1]
-                        ax.set_title(f"Band {b}: {f1:g}–{f2:g} Hz\n(max iter {n})",
-                                     fontsize=11, weight="bold")
-                    else:
-                        ax.set_title(f"Band {b}", fontsize=11, weight="bold")
-                if m == "misfit":
-                    for g in self._segments(d)[1:]:
-                        x0 = g["iter"].iloc[0] - 0.5
-                        ax.axvline(x0, color="k", ls="--", lw=1)
-                        ax.text(x0 + 0.1, 0.97, "switch", rotation=90, fontsize=7, va="top",
-                                transform=ax.get_xaxis_transform())
-                if m == "skip_fraction" and show_thresholds:
-                    for thr, lab in self._skip_thresholds(b, d):
-                        used_thr = True
-                        ax.axhline(thr, color=PHASE_COLORS["NormalizedL2"], ls=":", lw=1.5)
-                        ax.text(0.03, thr, lab, transform=ax.get_yaxis_transform(),
-                                va="top", fontsize=7, color=PHASE_COLORS["NormalizedL2"])
-                if annotate:
-                    self._annotate_last(ax, d, m, "iter")
-                if j == 0:
-                    ax.set_ylabel(self._label(m, normalize))
-                if i == nm - 1:
-                    ax.set_xlabel("iteration")
-                ax.grid(True, alpha=0.3)
+                row = axes[i]
+                if m in ("model_error", "corr"):
+                    lo, hi = min(a.get_ylim()[0] for a in row), max(a.get_ylim()[1] for a in row)
+                    for a in row:
+                        a.set_ylim(lo, hi)
+                elif m in ("sims_per_shot", "skip_fraction") and m in sel.columns:
+                    top = sel[m].max() * (k if m == "skip_fraction" else 1)
+                    top = max(0.35 * k, 1.15 * top) if m == "skip_fraction" else 1.18 * top
+                    for a in row:
+                        a.set_ylim(0, top)
 
-        handles = [Patch(color=c, label=f"{ph} phase") for ph, c in colors.items()
-                   if ph in set(df["phase"])]
-        for m in metrics:
-            st = METRIC_STYLE.get(m, {})
-            if not st.get("by_phase", True):
-                handles.append(Line2D([], [], color=st["color"], ls=st.get("ls", "-"),
-                                      marker=st.get("marker", "o"), label=st.get("legend", m)))
-        if used_thr:
-            handles.append(Line2D([], [], color=PHASE_COLORS["NormalizedL2"], ls=":", label="switch threshold"))
-        try:
-            fig.legend(handles=handles, loc="outside lower center", ncol=len(handles), frameon=False)
-        except ValueError:
-            fig.legend(handles=handles, loc="lower center", ncol=len(handles), frameon=False)
+            fig.legend(handles=handles, loc="lower center", ncol=ncol_leg, frameon=False,
+                       fontsize=leg_fs, bbox_to_anchor=(0.5, s(0.1) / H))
         return fig
